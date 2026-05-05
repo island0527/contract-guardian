@@ -1,0 +1,128 @@
+import json
+from typing import List
+from pydantic import BaseModel, Field
+from openai import OpenAI
+from config import Config
+
+class Clause(BaseModel):
+    title: str
+    content: str
+    category: str
+
+class RiskItem(BaseModel):
+    clause_title: str
+    risk_level: str
+    risk_description: str
+    impact_analysis: str
+    suggestion: str
+
+class RiskReport(BaseModel):
+    summary: str
+    high_risk_count: int
+    medium_risk_count: int
+    low_risk_count: int
+    risk_items: List[RiskItem]
+    action_plan: str
+
+class BaseAgent:
+    def __init__(self, client: OpenAI, config: Config):
+        self.client = client
+        self.config = config
+        self.model = config.MODEL_NAME
+        self.temperature = config.TEMPERATURE
+    
+    def _call_llm(self, prompt: str):
+        resp = self.client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=self.temperature,
+        )
+        return resp.choices[0].message.content
+
+class DocumentParserAgent(BaseAgent):
+    def run(self, raw_text: str) -> List[Clause]:
+        prompt = f"""
+你是一个合同解析专家。请从以下合同文本中提取关键条款。
+合同文本：
+{raw_text[:12000]}
+
+提取格式要求：
+1. 按章节或自然段提取
+2. 每个条款包含：标题、原文摘要、类别（付款/责任/知识产权/保密/争议等）
+3. 直接输出 JSON 数组，不要额外解释。
+"""
+        resp = self._call_llm(prompt)
+        try:
+            data = json.loads(resp)
+            return [Clause(**item) for item in data]
+        except:
+            clean_prompt = prompt + "\n请只输出合法的 JSON，不要包含 markdown 代码块标记。"
+            resp = self._call_llm(clean_prompt)
+            data = json.loads(resp)
+            return [Clause(**item) for item in data]
+
+class RiskAnalyzerAgent(BaseAgent):
+    def run(self, clauses: List[Clause]) -> RiskReport:
+        clauses_json = json.dumps([c.dict() for c in clauses], ensure_ascii=False, indent=2)
+        prompt = f"""
+你是一个资深法务风控专家。请对以下合同条款进行长链风险推理分析。
+
+【长链推理步骤】
+1. 识别：逐条分析条款中的核心义务、权利与潜在歧义
+2. 法律风险：检查是否存在违约金过高、无限责任等法律隐患
+3. 商业风险：分析付款周期、交付标准、保密范围等商业问题
+4. 综合评估：将风险分为高/中/低三个等级，给出可落地的修改建议
+
+合同条款：
+{clauses_json}
+
+请输出严格符合以下 JSON 结构的回答：
+{{
+    "summary": "整体风险评估摘要（100字内）",
+    "high_risk_count": int,
+    "medium_risk_count": int,
+    "low_risk_count": int,
+    "risk_items": [
+        {{
+            "clause_title": "涉及条款标题",
+            "risk_level": "高/中/低",
+            "risk_description": "风险详细描述",
+            "impact_analysis": "影响分析（长链推理过程）",
+            "suggestion": "修改建议"
+        }}
+    ],
+    "action_plan": "行动计划建议（含优先级排序）"
+}}
+不要输出任何额外解释，只输出合法 JSON。
+"""
+        resp = self._call_llm(prompt)
+        try:
+            data = json.loads(resp)
+            return RiskReport(**data)
+        except json.JSONDecodeError:
+            fix_prompt = "你刚才的输出不是合法 JSON。请严格按照要求的 JSON 格式重新输出，不要包含任何 markdown 标记或额外文字。"
+            fix_resp = self._call_llm(fix_prompt + "\n原始分析数据：" + resp)
+            data = json.loads(fix_resp)
+            return RiskReport(**data)
+
+class ReportGeneratorAgent(BaseAgent):
+    def run(self, report: RiskReport) -> str:
+        prompt = f"""
+你是一名高级合同顾问。请根据以下风险分析数据，生成一份专业、清晰的合同审查报告（Markdown格式）。
+
+风险数据：
+{report.json(ensure_ascii=False, indent=2)}
+
+报告应包含：
+1. 总体风险评估摘要
+2. 风险概览（高/中/低数量统计）
+3. 详细风险分析（每条风险条款的详情、影响分析、建议）
+4. 行动建议（按优先级排序）
+
+要求：
+- 语言专业但易读
+- 使用 Markdown 格式 (#, -, **等)
+- 对高风险项使用 ⚠️ 标记
+- 总字数不超过 2000 字
+"""
+        return self._call_llm(prompt)

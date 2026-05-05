@@ -1,0 +1,125 @@
+import streamlit as st
+import tempfile
+import os
+from pathlib import Path
+from pypdf import PdfReader
+from docx import Document
+from openai import OpenAI
+from config import Config
+from agents import DocumentParserAgent, RiskAnalyzerAgent, ReportGeneratorAgent
+
+st.set_page_config(page_title="合同审核 Agent", layout="wide")
+st.title("📜 智能合同审核 Agent")
+st.markdown("基于长链推理 + 多 Agent 协作的合同风险审计平台")
+
+with st.sidebar:
+    st.header("配置")
+    api_key = st.text_input("OpenAI API Key", type="password")
+    model = st.selectbox("模型", ["gpt-4o", "gpt-4-turbo", "gpt-3.5-turbo"], index=0)
+    temp = st.slider("Temperature", 0.0, 1.0, 0.2, step=0.05)
+
+uploaded_file = st.file_uploader("上传合同文件", type=["pdf", "docx", "txt"])
+
+def read_file_content(file):
+    with tempfile.NamedTemporaryFile(delete=False, suffix=Path(file.name).suffix) as tmp:
+        tmp.write(file.read())
+        tmp_path = tmp.name
+    ext = Path(file.name).suffix.lower()
+    text = ""
+    if ext == ".pdf":
+        reader = PdfReader(tmp_path)
+        for page in reader.pages:
+            text += page.extract_text() + "\n"
+    elif ext == ".docx":
+        doc = Document(tmp_path)
+        text = "\n".join([p.text for p in doc.paragraphs])
+    elif ext == ".txt":
+        with open(tmp_path, "r", encoding="utf-8") as f:
+            text = f.read()
+    os.unlink(tmp_path)
+    return text.strip()
+
+if uploaded_file is not None:
+    st.success(f"已上传: {uploaded_file.name}")
+    if st.button("开始审核", type="primary"):
+        if not api_key:
+            st.error("请输入 OpenAI API Key")
+            st.stop()
+        client = OpenAI(api_key=api_key)
+        config = Config()
+        config.OPENAI_API_KEY = api_key
+        config.MODEL_NAME = model
+        config.TEMPERATURE = temp
+        
+        progress_bar = st.progress(0)
+        status_text = st.status("准备中...", expanded=True)
+        
+        try:
+            status_text.write("读取文件...")
+            progress_bar.progress(15)
+            raw_text = read_file_content(uploaded_file)
+            if len(raw_text) < 10:
+                st.error("文件内容为空")
+                st.stop()
+            
+            status_text.write("Agent 1: 文档解析中...")
+            progress_bar.progress(35)
+            parser = DocumentParserAgent(client, config)
+            clauses = parser.run(raw_text)
+            st.success(f"解析出 {len(clauses)} 个条款")
+            
+            status_text.write("Agent 2: 长链风险推理中...")
+            progress_bar.progress(60)
+            analyzer = RiskAnalyzerAgent(client, config)
+            risk_report = analyzer.run(clauses)
+            st.success("风险分析完成")
+            
+            status_text.write("Agent 3: 生成报告中...")
+            progress_bar.progress(85)
+            reporter = ReportGeneratorAgent(client, config)
+            markdown_report = reporter.run(risk_report)
+            progress_bar.progress(100)
+            status_text.write("完成！")
+            status_text.update(label="审核完成", state="complete")
+            
+            col1, col2, col3 = st.columns(3)
+            col1.metric("条款总数", len(clauses))
+            col2.metric("高风险", risk_report.high_risk_count)
+            col3.metric("中风险", risk_report.medium_risk_count)
+            
+            st.subheader("风险摘要")
+            st.write(risk_report.summary)
+            
+            st.subheader("详细风险分析")
+            for i, item in enumerate(risk_report.risk_items):
+                severity = "🔴" if item.risk_level == "高" else "🟡" if item.risk_level == "中" else "🟢"
+                st.markdown(f"### {severity} {item.clause_title}")
+                st.markdown(f"**风险描述**: {item.risk_description}")
+                st.markdown(f"**影响分析**: {item.impact_analysis}")
+                st.markdown(f"**建议**: {item.suggestion}")
+                if i < len(risk_report.risk_items) - 1:
+                    st.divider()
+            
+            st.subheader("行动计划")
+            st.write(risk_report.action_plan)
+            
+            st.subheader("完整报告")
+            st.markdown(markdown_report)
+            
+            st.download_button(
+                label="下载报告 (Markdown)",
+                data=markdown_report,
+                file_name=f"{Path(uploaded_file.name).stem}_审核报告.md",
+                mime="text/markdown"
+            )
+        except Exception as e:
+            st.error(f"发生错误: {str(e)}")
+            status_text.update(label="处理失败", state="error")
+        finally:
+            progress_bar.empty()
+else:
+    st.info("请上传一份商业合同文件开始使用")
+    st.markdown("### 功能亮点\n- 多 Agent 协作\n- 长链风险推理\n- 结构化报告输出")
+
+st.markdown("---")
+st.caption("ContractGuardian v1.0 · 智能合同审核系统")
